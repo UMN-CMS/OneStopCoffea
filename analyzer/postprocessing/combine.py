@@ -8,6 +8,8 @@ import uproot
 import os
 import operator as op
 import jinja2
+import numpy as np
+import hist
 
 from analyzer.utils.structure_tools import (
     commonDict,
@@ -15,6 +17,25 @@ from analyzer.utils.structure_tools import (
     dotFormat,
 )
 from .processors import BasePostprocessor
+
+
+def flatten_if_2d(h, axis_name="gpr_bin", order="C"):
+    """
+    If h is 2D, flatten all bins into a 1D hist.Hist with linear edges.
+    """
+    if h.ndim != 2:
+        return h
+
+    counts2d = np.asarray(h.view(flow=False))
+    counts1d = counts2d.reshape(-1, order=order)
+
+    linear_edges = np.arange(counts1d.size + 1)
+
+    storage = h.storage_type() if hasattr(h, "storage_type") else hist.storage.Weight()
+
+    h1 = hist.Hist(hist.axis.Variable(linear_edges, name=axis_name), storage=storage)
+    h1[...] = counts1d
+    return h1
 
 
 def formatLines(elems, separator=" ", force_max=None):
@@ -43,7 +64,10 @@ class Channel:
 
 
 class DataCard:
-    def __init__(self):
+    def __init__(self, auto_mc_stats: str | None = None):
+        # Arguments for "* autoMCStats <threshold> [include-signal] [hist-mode]",
+        # e.g. "10 1". None disables the line.
+        self.auto_mc_stats = auto_mc_stats
         self.processes = []
         self.systematics = []
         self.channels = []
@@ -177,6 +201,9 @@ class DataCard:
         lines += self.constructObservations()
         lines += [""] * 2
         lines += self.constructSystematics()
+        if self.auto_mc_stats is not None:
+            lines += [""]
+            lines.append(f"* autoMCStats {self.auto_mc_stats}")
         output = "\n".join(lines) + "\n"
         return output
 
@@ -209,7 +236,7 @@ def _handleProcessSystematics(
                     card.addSystematic(syst_obj)
 
                 h_var = hist[{"systematic": syst_name}]
-                rf[f"{process_name}_{syst_name}"] = h_var
+                rf[f"{process_name}_{syst_name}"] = flatten_if_2d(h_var)
                 card.setProcessSystematic(proc, syst_obj, channel, 1.0)
 
 
@@ -237,11 +264,10 @@ def _processList(
                 h_nom = hist[{"variation": "nominal"}]
             else:
                 h_nom = hist[{"variation": 0}]
-            rate = h_nom.sum().value
-            rf[process_name] = h_nom
         else:
-            rate = hist.sum().value
-            rf[process_name] = hist
+            h_nom = hist
+        rate = h_nom.sum().value
+        rf[process_name] = flatten_if_2d(h_nom)
 
         card.setProcessRate(proc, channel, rate)
         card.addShape(
@@ -264,8 +290,13 @@ def _handleObservation(rf, card, observation, background, channel, root_file_nam
     if observation:
         if len(observation) != 1:
             raise ValueError("Observation must have exactly one element.")
-
-        rf["data_obs"] = observation[0].item.histogram
+        h = observation[0].item.histogram
+        if "variation" in h.axes.name:
+            if "nominal" in h.axes["variation"]:
+                h = h[{"variation": "nominal"}]
+            else:
+                h = h[{"variation": 0}]
+        rf["data_obs"] = flatten_if_2d(h)
         card.addObservation(channel, root_file_name, "data_obs", -1)
     else:
         background_hists = [item.item.histogram for item in background]
@@ -277,7 +308,7 @@ def _handleObservation(rf, card, observation, background, channel, root_file_nam
                     hist = hist[{"variation": "nominal"}]
                 else:
                     hist = hist[{"variation": 0}]
-            rf["data_obs"] = hist
+            rf["data_obs"] = flatten_if_2d(hist)
             card.addObservation(channel, root_file_name, "data_obs", -1)
 
 
@@ -289,11 +320,12 @@ def writeDatacard(
     output_dir,
     observation=None,
     systematics_pattern=None,
+    auto_mc_stats=None,
 ):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    card = DataCard()
+    card = DataCard(auto_mc_stats=auto_mc_stats)
 
     channel = Channel(channel_name)
     card.addChannel(channel)
@@ -350,7 +382,7 @@ elif command -v apptainer &> /dev/null && [ -d "/cvmfs/unpacked.cern.ch/gitlab-r
 
     function run_combine() {
        IMAGE="/cvmfs/unpacked.cern.ch/gitlab-registry.cern.ch/cms-analysis/general/combine-container:latest"
-       apptainer exec -B $(pwd -P) -B /cvmfs --pwd $(pwd -P)  $IMAGE /bin/bash -c 'source /cvmfs/cms.cern.ch/cmsset_default.sh && pushd $PWD && cd /home/cmsusr/CMSSW_14_1_0_pre4/ && eval $(scramv1 runtime -sh) && popd && exec \"$@\"' -- $@
+       apptainer exec -B $(pwd -P) -B /cvmfs --pwd $(pwd -P)  $IMAGE /bin/bash -c 'source /cvmfs/cms.cern.ch/cmsset_default.sh && pushd $PWD && cd /home/cmsusr/CMSSW_16_0_0/ && eval $(scramv1 runtime -sh) && popd && exec \"$@\"' -- $@
     }
     RUN_CMD="run_combine"
 
@@ -424,6 +456,8 @@ class CombineDatacard(BasePostprocessor):
     output_name: str
     channel: str
     systematics: str | None = None
+    # e.g. "10 1" -> "* autoMCStats 10 1" in the card; None = no autoMCStats
+    auto_mc_stats: str | None = None
 
     def getRunFuncs(self, group, prefix=None):
         signal = group["signal"]
@@ -451,6 +485,7 @@ class CombineDatacard(BasePostprocessor):
                 output_dir=formatted_output_dir,
                 channel_name=channel_name,
                 systematics_pattern=self.systematics,
+                auto_mc_stats=self.auto_mc_stats,
             )
 
 
@@ -462,6 +497,7 @@ def createDatacardsAndScript(
     observation=None,
     systematics_pattern=None,
     channel_name="bin1",
+    auto_mc_stats=None,
 ):
     datacard_path = writeDatacard(
         channel_name=channel_name,
@@ -471,6 +507,7 @@ def createDatacardsAndScript(
         common_metadata=common_meta,
         output_dir=output_dir,
         systematics_pattern=systematics_pattern,
+        auto_mc_stats=auto_mc_stats,
     )
 
     writeCountingExperimentScript(output_dir, [datacard_path])
